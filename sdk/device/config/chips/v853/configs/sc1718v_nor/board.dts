@@ -1,0 +1,1475 @@
+/*
+ * Allwinner Technology CO., Ltd. sun8iw21p1 soc board.
+ *
+ * soc board support.
+ */
+
+/dts-v1/;
+/* RISCV-E907 used 4MB */
+
+#include "sun8iw21p1.dtsi"
+
+/{
+	compatible = "allwinner,sun8iw21p1", "arm,sun8iw21p1", "allwinner,v853";
+	reg_usb_vbus: usb-vbus {
+		compatible = "regulator-fixed";
+		//gpio = <&pio PH 2 1 2 0 1>;
+		regulator-name = "usb-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+	};
+
+	/* 2026-11-05 CPU 提频验证（硬件已把 CPU 供电固定为 1.056V）
+	 * 原 cpu-supply = <> 导致 cpufreq-dt 拿不到 regulator、不接管，CPU 停在 boot0 的 900MHz。
+	 * 这里给一个固定 1.056V regulator 占位（不会真的调压），并把可用 OPP 限定为单档 1200MHz，
+	 * 这样不管 governor 选哪档都是 1200MHz，便于做稳定性验证。
+	 * opp-supported-hw 必须等于 sun50i_nvmem_xlate() 算出的掩码：
+	 *   ic_index=6(allwinner,v853) + vf_tbl_sel=<1> => value=9 => (1<<9)=0x200
+	 * 注：1200MHz@1.056V 对应原厂 0x100(1200@1.05V) 档位电压，属 0x200 这颗 bin 的超频验证。 */
+	cpu_vdd: cpu-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cpu-vdd";
+		regulator-min-microvolt = <1056000>;
+		regulator-max-microvolt = <1056000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	cpu_opp_ladder: opp-ladder {
+		compatible = "allwinner,sun50i-operating-points";
+		/* 必须声明 efuse cell：sun50i-cpufreq-nvmem 会在这个节点上
+		 * of_nvmem_cell_get("bin")，缺了会返回 -EINVAL → probe 失败 →
+		 * cpufreq-dt 根本不会注册，频率仍停在 boot0 的 900MHz。 */
+		nvmem-cells = <&cpubin_efuse>;
+		nvmem-cell-names = "bin";
+		opp-shared;
+		/* 两档都写真实供电 1.056V（硬件固定，不调压）。
+		 * 每档都必须带 opp-supported-hw，漏写的档会被 OPP 框架过滤掉。
+		 * cooling-device state: 0=1104MHz, 1=1008MHz（降序）。
+		 * 2026-11-10：默认最高频率定为 1104MHz（原 1200MHz 档已移除，
+		 * cpufreq-dt 的最高档即默认上限，故系统不会再跑到 1200MHz）。 */
+		opp@1008000000 {
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-microvolt = <1056000>;
+			clock-latency-ns = <244144>;
+			opp-supported-hw = <0x200>;
+		};
+		opp@1104000000 {
+			opp-hz = /bits/ 64 <1104000000>;
+			opp-microvolt = <1056000>;
+			clock-latency-ns = <244144>;
+			opp-supported-hw = <0x200>;
+		};
+	};
+	aliases {
+		pmu0 = &pmu0;
+		standby_param = &standby_param;
+	};
+
+	reserved-memory {
+		e907_dram: riscv_memserve {
+			reg = <0x0 0x47C00000 0x0 0x00400000>;
+			no-map;
+		};
+
+		vdev0buffer: vdev0buffer@0x47BC0000 {
+			// 256k reserved for shared mem pool 
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x47BC0000 0x0 0x40000>;
+			no-map;
+		};
+
+		vdev0vring0: vdev0vring0@0x47BBE000 {
+			reg = <0x0 0x47BBE000 0x0 0x2000>;
+			no-map;
+		};
+
+		vdev0vring1: vdev0vring1@0x47BBC000 {
+			reg = <0x0 0x47BBC000 0x0 0x2000>;
+			no-map;
+		};
+	};
+
+	rpbuf_controller0: rpbuf_controller@0 {
+		compatible = "allwinner,rpbuf-controller";
+		remoteproc = <&e907_rproc>;
+		ctrl_id = <0>;	/* index of /dev/rpbuf_ctrl */
+		//iommus = <&mmu_aw 5 1>;
+		status = "okay";
+	};
+
+	rpbuf_sample: rpbuf_sample@0 {
+		compatible = "allwinner,rpbuf-sample";
+		rpbuf = <&rpbuf_controller0>;
+		status = "okay";
+	};
+
+	acc: acc {
+		compatible = "allwinner,sunxi-acc";
+		acc-gpios = <&pio PE 5 0 1 0 0>;
+		acc-off-level = <1>;
+		/* D20/Q15/R62 drive AP-NMI independently of PE5. */
+		allwinner,acc-pmc = <&pmu0>;
+		allwinner,acc-nmi = <&nmi_intc>;
+		debounce-ms = <50>;
+		wakeup-source;
+		status = "okay";
+	};
+
+//	gpio-keys {
+//		compatible = "gpio-keys";
+//		status = "okay";
+//		acc-key {
+//			gpios = <&pio PE 5 0 1 0 1>;
+//			linux,code = <188>;
+//			label = "acc event";
+//			debounce-interval = <10>;
+//		};	
+//	};
+
+	soc@03000000 {
+
+		pmu0: pmu@07090000 {
+			compatible="x-powers,pmc";
+			#address-cells=<1>;
+			#size-cells=<0>;
+			reg=<0x0 0x07090208 0x0 0x0F8>;
+			interrupts=<GIC_SPI 140 IRQ_TYPE_LEVEL_HIGH>;
+
+			pmc_irq_boot_en=<1>;//IRQ NMI EN
+			pmc_irq_en = <1>; // Enables IRQ interrupt function 
+
+			pmc_alarm_waleup_en = <1>; 
+			pmc_on2off_extra_en = <1>;
+			pmc_vbus_control_en = <0>; 
+			pmc_vbus_wakeup_en = <1>; 
+			pmc_boot_seq = <0>; 
+			pmc_hw_clk_gating = <0>; 
+
+			status = "okay"; 
+			wake-up-source;
+
+			powerkey0: powerkey@0{
+				status = "disabled";
+				compatible = "x-powers,pmc-pek";
+				pmu_powkey_off_time = <6000>;
+				pmu_powkey_off_func = <2>;  //0:off    1:reset    2:irq
+				pmu_powkey_off_en = <0>;    //en
+				pmu_powkey_long_time = <1500>;
+				pmu_powkey_on_time = <512>;
+				wakeup_rising;
+				/*wakeup_falling;*/ 
+			};
+
+
+			usb_power_supply: usb_power_supply { 
+				compatible = "x‑powers,pmc‑usb‑power‑supply"; 
+				status = "disabled";
+				pmu_usbpc_vol = <4600>;
+				pmu_usbpc_cur = <500>; 
+				pmu_usbad_vol = <4600>;
+				pmu_usbad_cur = <2500>; 
+				wakeup_usb_in; 
+				wakeup_usb_out;
+			};
+
+		};
+
+		standby_param: standby_param {
+			/* Monitor inverts the union into SW_CFG[8:6].
+			 * With pmc_boot_seq=0, mask only SEQ1 (DRAM). */
+			vdd-cpu = <0x140>;
+			vdd-sys = <0x140>;
+			vcc-io = <0x140>;
+			vdd-pll = <0x140>;
+		};
+
+
+
+		wlan: wlan@0 {
+			compatible    = "allwinner,sunxi-wlan";
+			pinctrl-names = "default";
+			clock-names = "32k-fanout0";
+			clocks        = <&clk_fanout0>;
+			wlan_busnum    = <0x1>;
+			wlan_power_num = <1>;
+			wlan_power1    = "";
+			wlan_io_regulator = "";
+			wlan_power_voltage = <3300000>;
+			wlan_io_voltage = <3300000>;
+			wlan_regon    = <&pio PH 15 1 0x1 0x2 1>;
+			wlan_hostwake;// = <&pio PG 7 14 0x1 0x2 0>;
+			chip_en;
+			power_en;
+			status        = "okay";
+		//	wakeup-source;
+		};
+
+		gpio_para:gpio_para {
+			compatible  = "allwinner,sunxi-init-gpio";
+			gpio_num = <4>;
+			allwinner,suspend-low = "gpio_pin_2", "gpio_pin_4";
+			gpio_pin_1 = <&pio PE 8 1 2 0x03 0>;			
+			gpio_pin_2 = <&pio PG 7 1 1 0x03 1>;  // DC1SW_ON (GPS, CTP via RP47)
+			gpio_pin_3 = <&pio PD 20 1 1 0x03 0>; //pwm lcd led
+			gpio_pin_4 = <&pio PH 2 1 1 0x03 1>;  // USB-DRVVBUS -> R22 -> F_CAM_POWER
+			//gpio_pin_5 = <&pio PE 5 0 1 0x03 0>;
+			status      = "okay";
+		};
+
+		sunxi-info {
+		    compatible = "allwinner,sunxi-info";
+		};
+
+		vind0:vind@0 {
+			vind0_clk = <340000000>;
+			status = "okay";
+
+			csi2:csi@2 {
+				pinctrl-names = "default","sleep";
+				pinctrl-0 = <&ncsi_pins_a>;
+				pinctrl-1 = <&ncsi_pins_b>;
+				status = "disabled";
+			};
+		/*offline mode*/
+            tdm0:tdm@0 {
+		work_mode = <0>;
+	    };
+
+	    isp00:isp@0 {
+		work_mode = <0>;
+	    };
+		
+		isp10:isp@4 {
+			work_mode = <0>;
+		};
+
+	    scaler00:scaler@0 {
+		work_mode = <0>;
+	    };
+
+	    scaler10:scaler@4 {
+		work_mode = <0>;
+	    };
+
+	    scaler20:scaler@8 {
+		work_mode = <0>;
+	    };
+
+	    scaler30:scaler@12 {
+		work_mode = <0>;
+            };
+
+			
+
+			actuator0:actuator@0 {
+				device_type = "actuator0";
+				actuator0_name = "ad5820_act";
+				actuator0_slave = <0x18>;
+				actuator0_af_pwdn = <>;
+				actuator0_afvdd = "afvcc-csi";
+				actuator0_afvdd_vol = <2800000>;
+				status = "disabled";
+			};
+
+			flash0:flash@0 {
+				device_type = "flash0";
+				flash0_type = <2>;
+				flash0_en = <>;
+				flash0_mode = <>;
+				flash0_flvdd = "";
+				flash0_flvdd_vol = <>;
+				status = "disabled";
+			};
+
+			sensor0:sensor@0 {
+				device_type = "sensor0";
+				sensor0_mname = "tp2804_mipi";
+				sensor0_twi_cci_id = <0>;
+				sensor0_twi_addr = <0x88>;
+				sensor0_mclk_id = <0>;
+				sensor0_pos = "rear";
+				sensor0_isp_used = <0>;
+				sensor0_fmt = <0>;
+				sensor0_stby_mode = <0>;
+				sensor0_vflip = <0>;
+				sensor0_hflip = <0>;
+				sensor0_iovdd-supply = <>;
+				sensor0_iovdd_vol = <1800000>;
+				sensor0_avdd-supply = <>;
+				sensor0_avdd_vol = <2800000>;
+				sensor0_dvdd-supply = <>;
+				sensor0_dvdd_vol = <1200000>;
+				sensor0_power_en = <>;
+				sensor0_reset = <&pio PA 18 1 0 1 0>;
+				sensor0_pwdn = <&pio PA 19 1 0 1 0>;
+				sensor0_sm_hs = <>;
+				sensor0_sm_vs = <>;
+				flash_handle = <&flash0>;
+				act_handle = <&actuator0>;
+				status	= "okay";
+			};
+
+			
+
+			sensor1:sensor@1 {
+			    device_type = "sensor1";
+			    sensor1_mname = "tp2804_mipi_2";
+			    sensor1_twi_cci_id = <1>;
+			    sensor1_twi_addr = <0x88>;
+			    sensor1_mclk_id = <1>;
+			    sensor1_pos = "front";
+			    sensor1_isp_used = <0>;
+			    sensor1_fmt = <0>;
+			    sensor1_stby_mode = <0>;
+			    sensor1_vflip = <0>;
+			    sensor1_hflip = <0>;
+			    sensor1_iovdd-supply = <>;
+			    sensor1_iovdd_vol = <1800000>;
+			    sensor1_avdd-supply = <>;
+			    sensor1_avdd_vol = <2800000>;
+			    sensor1_dvdd-supply = <>;
+			    sensor1_dvdd_vol = <1200000>;
+			    sensor1_power_en = <>;
+			    sensor1_reset = <&pio PA 20 1 0 1 0>;
+			    sensor1_pwdn = <&pio PA 21 1 0 1 0>;
+			    sensor1_sm_hs = <>;
+			    sensor1_sm_vs = <>;
+			    flash_handle = <>;
+			    act_handle = <>;
+			    status	= "okay";
+			};
+
+			vinc00:vinc@0 {
+				vinc0_csi_sel = <0>;
+				vinc0_mipi_sel = <0>;
+				vinc0_isp_sel = <0>;
+				vinc0_isp_tx_ch = <0>;
+				vinc0_tdm_rx_sel = <0xff>;
+				vinc0_rear_sensor_sel = <0>;
+				vinc0_front_sensor_sel = <0>;
+				vinc0_sensor_list = <0>;
+				work_mode = <0>;
+				status = "okay";
+			};
+
+			vinc01:vinc@1 {
+				vinc1_csi_sel = <0>;
+				vinc1_mipi_sel = <0>;
+				vinc1_isp_sel = <0>;
+				vinc1_isp_tx_ch = <0>;
+				vinc1_tdm_rx_sel = <0xff>;
+				vinc1_rear_sensor_sel = <0>;
+				vinc1_front_sensor_sel = <0>;
+				vinc1_sensor_list = <0>;
+				work_mode = <0>;
+				status = "okay";
+			};
+			vinc10:vinc@4 {
+				vinc4_csi_sel = <0>;
+				vinc4_mipi_sel = <0>;
+				vinc4_isp_sel = <0>;
+				vinc4_isp_tx_ch = <0>;
+				vinc4_tdm_rx_sel = <0>;
+				vinc4_rear_sensor_sel = <0>;
+				vinc4_front_sensor_sel = <0>;
+				vinc4_sensor_list = <0>;
+				work_mode = <0>;
+				status = "disable";
+			};
+
+			vinc20:vinc@8 {
+				vinc8_csi_sel = <1>;
+				vinc8_mipi_sel = <1>;
+				vinc8_isp_sel = <4>;
+				vinc8_isp_tx_ch = <0>;
+				vinc8_tdm_rx_sel = <0xff>;
+				vinc8_rear_sensor_sel = <1>;
+				vinc8_front_sensor_sel = <1>;
+				vinc8_sensor_list = <0>;
+				work_mode = <0>;
+				status = "okay";
+			};
+
+			vinc21:vinc@9 {
+				vinc9_csi_sel = <1>;
+				vinc9_mipi_sel = <1>;
+				vinc9_isp_sel = <4>;
+				vinc9_isp_tx_ch = <0>;
+				vinc9_tdm_rx_sel = <0xff>;
+				vinc9_rear_sensor_sel = <1>;
+				vinc9_front_sensor_sel = <1>;
+				vinc9_sensor_list = <0>;
+				work_mode = <0>;
+				status = "okay";
+			};
+
+			vinc30:vinc@12 {
+				vinc3_csi_sel = <0>;
+				vinc3_mipi_sel = <0>;
+				vinc3_isp_sel = <0>;
+				vinc3_isp_tx_ch = <0>;
+				vinc3_tdm_rx_sel = <0>;
+				vinc3_rear_sensor_sel = <0>;
+				vinc3_front_sensor_sel = <0>;
+				vinc3_sensor_list = <0>;
+				work_mode = <0>;
+				status = "disabled";
+			};
+		};		
+
+	};
+
+
+};
+&npu {
+	clock-frequency = <492000000>;/*0.9V 432M; 0.96V 492M*/
+};
+
+&uart0 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&uart0_pins_active>;
+	pinctrl-1 = <&uart0_pins_sleep>;
+	status = "okay";
+};
+
+&uart1 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&uart1_pins_active>;
+	pinctrl-1 = <&uart1_pins_sleep>;
+	status = "disabled";
+};
+
+&uart2 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&uart2_pins_active>;
+	pinctrl-1 = <&uart2_pins_sleep>;
+	status = "okay";
+};
+
+&uart3 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&uart3_pins_active>;
+	pinctrl-1 = <&uart3_pins_sleep>;
+	status = "okay";
+};
+
+&pio {
+
+	uart0_pins_active: uart0@0 {
+		allwinner,pins = "PH9", "PH10";
+		allwinner,function = "uart0";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;
+	};
+
+	uart0_pins_sleep: uart0@1 {
+		allwinner,pins = "PH9", "PH10";
+		allwinner,function = "gpio_in";
+		allwinner,muxsel = <0>;
+	};
+
+	uart1_pins_active: uart1@0 {
+		allwinner,pins = "PG6", "PG7";
+		allwinner,function = "uart1";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;
+	};
+
+	uart1_pins_sleep: uart1@1 {
+		allwinner,pins = "PG6", "PG7";
+		allwinner,function = "gpio_in";
+		allwinner,muxsel = <0>;
+	};
+
+	uart2_pins_active: uart2@0 {
+		allwinner,pins = "PE12", "PE13";
+		allwinner,function = "uart2";
+		allwinner,muxsel = <6>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;
+	};
+
+	uart2_pins_sleep: uart2@1 {
+		allwinner,pins = "PE12", "PE13";
+		allwinner,function = "gpio_in";
+		allwinner,muxsel = <0>;
+	};
+
+	uart3_pins_active: uart3@0 {
+		allwinner,pins = "PH0", "PH1";
+		allwinner,function = "uart3";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;
+	};
+
+	uart3_pins_sleep: uart3@1 {
+		allwinner,pins = "PH0", "PH1";
+		allwinner,function = "gpio_in";
+		allwinner,muxsel = <0>;
+	};
+
+	spi0_pins_a: spi0@0 {
+		allwinner,pins = "PC0", "PC2", "PC3";
+		allwinner,pname = "spi0_sclk", "spi0_mosi", "spi0_miso";
+		allwinner,function = "spi0";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	spi0_pins_b: spi0@1 {
+		allwinner,pins = "PC1", "PC5", "PC4";
+		allwinner,pname = "spi0_cs0", "spi0_hold", "spi0_wp";
+		allwinner,function = "spi0";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;   // only CS should be pulled up
+	};
+
+	spi0_pins_c: spi0@2 {
+		allwinner,pins = "PC0", "PC1", "PC2", "PC3", "PC4", "PC5";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <7>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	spi1_pins_a: spi1@0 {
+		allwinner,pins = "PF31", "PF24", "PF29",
+					 "PF26", "PF30";
+		allwinner,pname = "spi0_sclk", "spi0_mosi",
+					 "spi0_miso", "spi0_hold", "spi0_wp";
+		allwinner,function = "spi0";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	spi1_pins_b: spi1@1 {
+		allwinner,pins = "PF25";
+		allwinner,pname = "spi0_cs0";
+		allwinner,function = "spi0";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;   // only CS should be pulled up
+	};
+
+	spi1_pins_c: spi1@2 {
+		allwinner,pins = "PF24", "PF25", "PF26", "PF29", "PF30", "PF31";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <7>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	spif0_pins_a: spif0@0 {
+	/* aw1886 fpga PF11 can't be set */
+	allwinner,pins = "PF24", "PF29", "PF26", "PF30",
+						"PF31","PF20", "PF21", "PF22",
+						"PF23";
+/*
+		allwinner,pins = "PF24", "PF29", "PF26", "PF30",
+						"PF31","PF20", "PF21", "PF22",
+						"PF23","PF11";
+*/
+		allwinner,pname = "spif0_mosi", "spif0_miso", "spif0_hold", "spif0_wp",
+						"spif0_sck", "spif0_dq4", "spif0_dq5", "spif0_dq6",
+						"spif0_dq7", "spif0_dqs";
+		allwinner,function = "spif";
+		allwinner,muxsel = <3>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	spif0_pins_b: spif0@1 {
+		allwinner,pins = "PF25";
+		allwinner,pname = "spif0_cs0";
+		allwinner,function = "spif";
+		allwinner,muxsel = <3>;
+		allwinner,drive = <1>;
+		allwinner,pull = <1>;   // only CS should be pulled up
+	};
+
+	spif0_pins_c: spif0@2 {
+		allwinner,pins = "PF24", "PF29", "PF26", "PF30",
+						"PF31","PF20", "PF21", "PF22",
+						"PF23", "PF25", "PF11";
+		allwinner,pname = "spif0_mosi", "spif0_miso", "spif0_hold", "spif0_wp",
+						"spif0_sck", "spif0_dq4", "spif0_dq5", "spif0_dq6",
+						"spif0_dq7", "spif0_cs", "spif0_dqs";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xF>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	twi0_pins_a: twi0@0 {
+		allwinner,pins = "PA16", "PA17";
+		allwinner,pname = "twi0_scl", "twi0_sda";
+		allwinner,function = "twi0";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <0>;
+		allwinner,pull = <1>;
+	};
+
+	twi0_pins_b: twi0@1 {
+		allwinner,pins = "PA16", "PA17";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <0>;
+		allwinner,pull = <0>;
+	};
+
+	twi1_pins_a: twi1@0 {
+		allwinner,pins = "PA14", "PA15";
+		allwinner,pname = "twi1_scl", "twi1_sda";
+		allwinner,function = "twi1";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <0>;
+		allwinner,pull = <1>;
+	};
+
+	twi1_pins_b: twi1@1 {
+		allwinner,pins = "PA14", "PA15";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <0>;
+		allwinner,pull = <0>;
+	};
+
+	twi2_pins_a: twi2@0 {
+		allwinner,pins = "PH5", "PH6";
+		allwinner,pname = "twi2_scl", "twi2_sda";
+		allwinner,function = "twi2";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <0>;
+		allwinner,pull = <1>;
+	};
+
+	twi2_pins_b: twi2@1 {
+		allwinner,pins = "PH5", "PH6";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <0>;
+		allwinner,pull = <0>;
+	};
+
+	twi3_pins_a: twi3@0 {
+		allwinner,pins = "PH13", "PH14";
+		allwinner,pname = "twi3_scl", "twi3_sda";
+		allwinner,function = "twi3";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <0>;
+		allwinner,pull = <1>;
+	};
+
+	twi3_pins_b: twi3@1 {
+		allwinner,pins = "PH13", "PH14";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <0>;
+		allwinner,pull = <0>;
+	};
+
+	twi4_pins_a: twi4@0 {
+		allwinner,pins = "PI1", "PI2";
+		allwinner,pname = "twi4_scl", "twi4_sda";
+		allwinner,function = "twi4";
+		allwinner,muxsel = <6>;
+		allwinner,drive = <0>;
+		allwinner,pull = <1>;
+	};
+
+	twi4_pins_b: twi4@1 {
+		allwinner,pins = "PI1", "PI2";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <0>;
+		allwinner,pull = <0>;
+	};
+
+	dmic_pins_a: dmic@0 {
+		allwinner,pins = "PH0", "PH1", "PH2", "PH3", "PH4";
+		allwinner,function = "dmic";
+		allwinner,muxsel = <6>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	dmic_pins_b: dmic_sleep@0 {
+		allwinner,pins = "PH0", "PH1", "PH2", "PH3", "PH4";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	daudio0_pins_a: daudio0@0 {
+		allwinner,pins = "PH0", "PH1", "PH2", "PH3", "PH4";
+		allwinner,function = "i2s0";
+		allwinner,muxsel = <3>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	daudio0_pins_b: daudio0_sleep@0 {
+		allwinner,pins = "PH0", "PH1", "PH2", "PH3", "PH4";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	daudio1_pins_a: daudio1@0 {
+		allwinner,pins = "PE7", "PE8", "PE9", "PE10", "PE11";
+		allwinner,function = "i2s1";
+		allwinner,muxsel = <7>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	daudio1_pins_b: daudio1_sleep@0 {
+		allwinner,pins = "PE7", "PE8", "PE9", "PE10", "PE11";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+
+	pwm8_pin_a: pwm8@0 {
+		pins = "PH8";
+		function = "pwm8";
+		muxsel = <2>;
+		drive-strength = <10>;
+		bias-pull-up;
+	};
+
+	pwm8_pin_b: pwm8@1 {
+		pins = "PH8";
+		function = "gpio_in";
+		muxsel = <0>;
+	};
+
+	pwm9_pin_a: pwm9@0 {
+		pins = "PD22";
+		function = "pwm9";
+		muxsel = <2>;
+		drive-strength = <10>;
+		bias-pull-up;
+	};
+
+	pwm9_pin_b: pwm9@1 {
+		pins = "PD22";
+		function = "gpio_in";
+		muxsel = <0>;
+	};
+
+	wiegand_pins_a: wiegand@0 {
+		pins = "PH13", "PH14";
+		function = "wiegand";
+		muxsel = <7>;
+		drive-strength = <10>;
+		bias-pull-up;
+	};
+
+	wiegand_pins_b: wiegand@1 {
+		pins = "PH13", "PH14";
+		function = "io_disabled";
+		muxsel = <0xf>;
+	};
+
+	gmac0_pins_a: gmac0@0 {
+		allwinner,pins = "PE0", "PE1", "PE2", "PE3",
+				"PE4",  "PE6", "PE7",//PE5
+				"PE8", "PE9", "PE10", "PE11",
+				"PE12", "PE13", "PE14", "PE15";
+		allwinner,function = "rgmii";
+		allwinner,drive = <1>;
+		allwinner,muxsel = <3>;
+		allwinner,pull = <0>;
+	};
+
+	gmac0_pins_b: gmac0@1 {
+		allwinner,pins = "PE0", "PE1", "PE2", "PE3",
+				"PE4",  "PE6", "PE7",
+				"PE8", "PE9", "PE10", "PE11",
+				"PE12", "PE13", "PE14", "PE15";
+		allwinner,function = "gpio_in";
+		allwinner,drive = <0>;
+		allwinner,muxsel = <0>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk0_pins_a: csi_mclk0@0 {
+		allwinner,pins = "PA12";
+		allwinner,pname = "mipi_csi_mclk0";
+		allwinner,function = "mipi_csi_mclk0";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk0_pins_b: csi_mclk0@1 {
+		allwinner,pins = "PA12";
+		allwinner,pname = "mipi_csi_mclk0";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk1_pins_a: csi_mclk1@0 {
+		allwinner,pins = "PA13";
+		allwinner,pname = "mipi_csi_mclk1";
+		allwinner,function = "mipi_csi_mclk1";
+		allwinner,muxsel = <4>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk1_pins_b: csi_mclk1@1 {
+		allwinner,pins = "PA13";
+		allwinner,pname = "mipi_csi_mclk1";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk2_pins_a: csi_mclk2@0 {
+		allwinner,pins = "PE1";
+		allwinner,pname = "ncsi_mclk";
+		allwinner,function = "ncsi_mclk";
+		allwinner,muxsel = <2>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+
+	csi_mclk2_pins_b: csi_mclk2@1 {
+		allwinner,pins = "PE1";
+		allwinner,pname = "ncsi_mclk";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <2>;
+		allwinner,pull = <0>;
+	};
+	
+	dsi4lane_pins_a: dsi4lane@0 {
+		allwinner,pins = "PD1", "PD2", "PD3", "PD4", "PD5", "PD6", "PD7",  "PD9",  "PD10", "PD11";
+		allwinner,pname = "PD1", "PD2", "PD3", "PD4", "PD5", "PD6", "PD7",  "PD9",  "PD10", "PD11";
+		allwinner,function = "dsi";
+		allwinner,muxsel = <5>;
+		allwinner,drive = <3>;
+		allwinner,pull = <0>;
+	};
+	dsi4lane_pins_b: dsi4lane@1 {
+		allwinner,pins = "PD1", "PD2", "PD3", "PD4", "PD5", "PD6", "PD7",  "PD9",  "PD10", "PD11";
+		allwinner,pname = "PD1", "PD2", "PD3", "PD4", "PD5", "PD6", "PD7",  "PD9",  "PD10", "PD11";
+		allwinner,function = "io_disabled";
+		allwinner,muxsel = <0xf>;
+		allwinner,drive = <1>;
+		allwinner,pull = <0>;
+	};
+	
+};
+
+&spi0 {
+	clock-frequency = <100000000>;
+	pinctrl-0 = <&spi0_pins_a &spi0_pins_b>;
+	pinctrl-1 = <&spi0_pins_c>;
+	pinctrl-names = "default", "sleep";
+	spi_slave_mode = <0>;
+	spi_dbi_enable = <0>;
+	spi0_cs_number = <1>;
+	status = "disabled";
+
+	spi_board0 {
+		device_type = "spi_board0";
+		compatible = "spi-nor";
+		spi-max-frequency = <0x05F5E100>;
+		m25p,fast-read = <1>;
+		/*individual_lock;*/
+		reg = <0x0>;
+		spi-rx-bus-width=<0x04>;
+		spi-tx-bus-width=<0x04>;
+		status="disabled";
+	};
+
+	spi-nand@0 {
+		compatible = "spi-nand";
+		spi-max-frequency=<0x05F5E100>;
+		reg = <0x0>;
+		spi-rx-bus-width=<0x04>;
+		spi-tx-bus-width=<0x04>;
+		status="disabled";
+	};
+};
+
+&spi1 {
+	clock-frequency = <100000000>;
+	pinctrl-0 = <&spi1_pins_a &spi1_pins_b>;
+	pinctrl-1 = <&spi1_pins_c>;
+	pinctrl-names = "default", "sleep";
+	spi_slave_mode = <0>;
+	spi_dbi_enable = <1>;
+	spi1_cs_number = <1>;
+	status = "disabled";
+
+	spi_board1@0 {
+		device_type = "spi_dbi";
+		compatible = "sunxi,spidbi";
+		spi-max-frequency = <0x5f5e100>;
+		reg = <0x0>;
+		spi-rx-bus-width = <0x4>;
+		spi-tx-bus-width = <0x4>;
+		status = "disabled";
+	};
+};
+
+
+&twi0 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&twi0_pins_a>;
+	pinctrl-1 = <&twi0_pins_b>;
+	pinctrl-names = "default", "sleep";
+	twi_drv_used = <0>;
+	twi-supply = <>;
+	twi_pkt_interval = <0>;
+	status = "okay";
+};
+
+&twi1 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&twi1_pins_a>;
+	pinctrl-1 = <&twi1_pins_b>;
+	pinctrl-names = "default", "sleep";
+	twi_drv_used = <0>;
+	twi-supply = <>;
+	twi_pkt_interval = <0>;
+	status = "okay";
+};
+
+&twi2 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&twi2_pins_a>;
+	pinctrl-1 = <&twi2_pins_b>;
+	pinctrl-names = "default", "sleep";
+	twi_drv_used = <0>;
+	twi-supply = <>;
+	twi_pkt_interval = <0>;
+	status = "okay";
+
+	jd_ts: touchscreen@68 {
+		compatible = "jadard,jdcommon"; 
+		reg = <0x68>;
+		
+		interrupt-parent = <&pio>;
+//		interrupts = <PH 7 IRQ_TYPE_EDGE_FALLING>; 
+	       
+		jadard,irq-gpio = <&pio PH 7 0 1 1 1>;
+		jadard,rst-gpio = <&pio PH 8 1 1 1 0>;
+		
+		jadard,panel-max-points = <1>;      
+		jadard,int-is-edge = <0>;           
+		jadard,stylus = <0>;                  
+		jadard,panel-sense-nums = <18 32>;   
+		jadard,panel-coords = <0 720 0 1440>; 
+	    
+//		touchscreen-inverted-x;
+//		touchscreen-swapped-x-y;
+	    };
+
+};
+
+&twi3 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&twi3_pins_a>;
+	pinctrl-1 = <&twi3_pins_b>;
+	pinctrl-names = "default", "sleep";
+	/* For stability and backwards compatibility, we recommend setting ‘twi_drv_used\E2\80?to 0  */
+	twi_drv_used = <0>;
+	twi-supply = <>;
+	twi_pkt_interval = <0>;
+	status = "okay";
+};
+
+&twi4 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&twi4_pins_a>;
+	pinctrl-1 = <&twi4_pins_b>;
+	pinctrl-names = "default", "sleep";
+	/* For stability and backwards compatibility, we recommend setting ‘twi_drv_used\E2\80?to 0  */
+	twi_drv_used = <0>;
+	twi-supply = <>;
+	twi_pkt_interval = <0>;
+	no_suspend = <1>;
+	status = "disabled";	
+};
+
+&cpu0 {
+	/* 原为 cpu-supply = <>：cpufreq-dt 无法接管，频率停在 900MHz。
+	 * 现在指向固定 1.056V 占位 regulator（硬件已改 1.056V），
+	 * 并使用 1008/1104MHz 两档 OPP 表（默认最高 1104MHz）。 */
+	cpu-supply = <&cpu_vdd>;
+	vf_tbl_sel = <1>;
+	operating-points-v2 = <&cpu_opp_ladder>;
+};
+
+/* ---------------- CPU 热保护（覆盖 SoC dtsi 的默认 IPA） ----------------
+ * 默认 governor 是 power_allocator，且 dtsi 里 sustainable-power = <68>（mW，
+ * 对 A7 满载明显偏小），一旦到 90°C 可能被压到最低档。这里改用 step_wise，
+ * 按 trip 阶梯降档，行为可预测，不依赖功率模型。
+ * cooling state 映射（cpufreq cooling 按频率降序建表，只有两档）：
+ *   0 = 1104MHz   1 = 1008MHz
+ * 80°C → state 1(1008)，110°C critical 关机。 */
+&cpu_threshold {
+	temperature = <80000>;
+	hysteresis = <2000>;
+};
+
+&cpu_target {
+	hysteresis = <2000>;
+};
+
+&{/thermal-zones/cpu_thermal_zone} {
+	/* 注意：这版 Allwinner 改过的 of-thermal.c 读的属性名是 "policy"，
+	 * 不是标准内核的 "governor"（写 governor 会被忽略，仍用默认 power_allocator）。 */
+	policy = "step_wise";
+
+	cooling-maps {
+		/* 80°C → 降到 1008MHz（state 1，两档表的最低档） */
+		map0 {
+			trip = <&cpu_threshold>;
+			cooling-device = <&cpu0 1 1>;
+		};
+		/* 原 90°C → state 2 的映射随 1200MHz 档一并移除（已无更低档可降），
+		 * cpu_target trip 保留但不再绑定冷却设备，90°C 之后由 110°C critical 保护。 */
+	};
+};
+
+&codec {
+    /* 电源配置 */
+    avcc-vol = <1800000>;           /* 1.8V，单位 uV */
+    
+    /* 音量配置 */
+    lineout-vol = <31>;             /* LINEOUT 音量，0~31，31=0dB */
+    digital_vol = <63>;           /* 数字音量，0~63，0x00=-73.08dB */
+    lineout-single;                 /* 单端输出，功放为单端输入 */
+
+    /* MIC 增益配置 */
+    mic1gain = <31>;                /* MIC1 增益，31=36dB */
+    mic2gain = <31>;                /* MIC2 增益，31=36dB */
+    
+    /* ADC 延时配置 */
+    adcdelaytime = <0>;             /* ADC 录音延时，单位 ms */
+    
+    /* PA（功放）配置 - 使用新版格式 */
+    pa-pin-max = <1>;               /* PA 引脚数量 */
+    pa-pin-0 = <&pio PH 4 1 1 1 1>; /* PA 使能引脚 */
+    pa-pin-level-0 = <1>;           /* 高电平有效 */
+    pa-pin-msleep-0 = <0>;          /* 使能后延时，单位 ms */
+    
+    /* 功能开关 */
+    tx-hub-en;                      /* 使能同源播放（多声卡同步播放）*/
+    rx-sync-en;                     /* 使能同步录音（多声卡同步录音）*/
+    
+    status = "okay";
+};
+
+&codec_plat {
+	status		= "okay";
+};
+
+&codec_mach {
+	status		= "okay";
+	soundcard-mach,cpu {
+		sound-dai = <&codec_plat>;
+	};
+	soundcard-mach,codec {
+		sound-dai = <&codec>;
+	};
+};
+
+/* audio dirver module -> DMIC */
+&dmic_plat {
+	rx-chmap	= <0x76543210>;
+	data-vol	= <0xB0>;
+	rxdelaytime	= <0>;
+	pinctrl-used;
+	pinctrl-names	= "default","sleep";
+	pinctrl-0	= <&dmic_pins_a>;
+	pinctrl-1	= <&dmic_pins_b>;
+	rx-sync-en;
+	status		= "disabled";
+};
+
+&dmic_mach {
+	status		= "disabled";
+	soundcard-mach,cpu {
+		sound-dai = <&dmic_plat>;
+		soundcard-mach,pll-fs	= <1>; /* pll freq = 24.576M or 22.5792M * pll-fs */
+	};
+	soundcard-mach,codec {
+	};
+};
+
+/* audio dirver module -> I2S/PCM */
+&daudio0_plat {
+	tdm-num		= <0>;
+	tx-pin		= <0>;
+	rx-pin		= <0>;
+	/* pinctrl-used; */
+	/* pinctrl-names= "default","sleep"; */
+	/* pinctrl-0	= <&daudio0_pins_a>; */
+	/* pinctrl-1	= <&daudio0_pins_b>; */
+	tx-hub-en;
+	rx-sync-en;
+	status		= "okay";
+};
+
+&daudio0_mach {
+	soundcard-mach,format		= "i2s";
+	soundcard-mach,frame-master	= <&daudio0_cpu>;
+	soundcard-mach,bitclock-master	= <&daudio0_cpu>;
+	/* soundcard-mach,frame-inversion; */
+	/* soundcard-mach,bitclock-inversion; */
+	soundcard-mach,slot-num		= <2>;
+	soundcard-mach,slot-width	= <32>;
+	status		= "okay";
+	daudio0_cpu: soundcard-mach,cpu {
+		sound-dai = <&daudio0_plat>;
+		soundcard-mach,pll-fs	= <1>; /* pll freq = 24.576M or 22.5792M * pll-fs */
+		soundcard-mach,mclk-fs	= <0>; /* mclk freq = pcm rate * mclk-fs */
+	};
+	daudio0_codec: soundcard-mach,codec {
+	};
+};
+
+&daudio1_plat {
+	tdm-num		= <1>;
+	tx-pin		= <0>;
+	rx-pin		= <0>;
+	/* pinctrl-used; */
+	/* pinctrl-names= "default","sleep"; */
+	/* pinctrl-0	= <&daudio1_pins_a>; */
+	/* pinctrl-1	= <&daudio1_pins_b>; */
+	tx-hub-en;
+	rx-sync-en;
+	status		= "disabled";
+};
+
+&daudio1_mach {
+	soundcard-mach,format		= "i2s";
+	soundcard-mach,frame-master	= <&daudio1_cpu>;
+	soundcard-mach,bitclock-master	= <&daudio1_cpu>;
+	/* soundcard-mach,frame-inversion; */
+	/* soundcard-mach,bitclock-inversion; */
+	soundcard-mach,slot-num		= <2>;
+	soundcard-mach,slot-width	= <32>;
+	status		= "disabled";
+	daudio1_cpu: soundcard-mach,cpu {
+		sound-dai = <&daudio1_plat>;
+		soundcard-mach,pll-fs	= <1>; /* pll freq = 24.576M or 22.5792M * pll-fs */
+		soundcard-mach,mclk-fs	= <0>; /* mclk freq = pcm rate * mclk-fs */
+	};
+	daudio1_codec: soundcard-mach,codec {
+	};
+};
+/* audio dirver module -> END */
+
+&usbc0 {
+	device_type = "usbc0";
+	usb_port_type = <0x2>;
+	usb_detect_type = <0x1>;
+	usb_detect_mode = <0x0>;
+//	usb_id_gpio     = <&pio PH 14 0 1 0xffffffff 0xffffffff>;
+	usb_det_vbus_gpio   = <&pio PH 3 0 1 0xffffffff 0xffffffff>;
+	usb_regulator_io = "nocare";
+	usb_wakeup_suspend = <0x0>;
+	usb_luns = <0x3>;
+	usb_serial_unique = <0x0>;
+	usb_serial_number = "20080411";
+	status = "okay";
+};
+
+&udc {
+	status = "okay";
+};
+
+&ehci0 {
+	drvvbus-supply = <>;
+	status = "okay";
+};
+
+&ohci0 {
+	drvvbus-supply = <>;
+	status = "okay";
+};
+
+&pwm8 {
+	pinctrl-names = "active", "sleep";
+	pinctrl-0 = <&pwm8_pin_a>;
+	pinctrl-1 = <&pwm8_pin_b>;
+	status = "okay";
+};
+
+&pwm9 {
+	pinctrl-names = "active", "sleep";
+	pinctrl-0 = <&pwm9_pin_a>;
+	pinctrl-1 = <&pwm9_pin_b>;
+	status = "okay";
+};
+
+&gpadc {
+	channel_num = <4>;
+	channel_select = <0x0b>;
+	channel_data_select = <0x00>;
+	channel_compare_select = <0x03>;
+	channel_cld_select = <0x03>;
+	channel_chd_select = <0x00>;
+	channel0_compare_lowdata = <1700000>;
+	channel0_compare_higdata = <1200000>;
+	channel1_compare_lowdata = <460000>;
+	channel1_compare_higdata = <1200000>;
+	key_cnt = <3>;
+	key0_vol = <130>;
+	key0_val = <115>;
+	key1_vol = <800>;
+	key1_val = <114>;
+	key2_vol = <1300>;
+	key2_val = <139>;
+//	key3_vol = <750>;
+//	key3_val = <28>;
+//	key4_vol = <880>;
+//	key4_val = <102>;
+	status = "okay";
+};
+
+&wiegand {
+	protocol-type		= <0>;		/* select protocol-type; 0:26bit, 1:34bit */
+	signal-duration		= <110>;	/* duty cycle, range is determined by clock_div */
+	signal-period		= <1178>;	/* cycle length, range is determined by clock_div */
+	high-parity-polar	= <0x01>;	/* select high parity bit polarity 1:odd parity; 0:even parity */
+	low-parity-polar	= <0x00>;	/* select low parity bit polarity 1:odd parity; 0:even parity */
+	data-polar		= <0x01>;	/* select the bit polarity 0:normal; 1:inverse */
+	clock-div		= <0x18>;	/* set the clock division ratio, range: 0-48 */
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&wiegand_pins_a>;
+	pinctrl-1 = <&wiegand_pins_b>;
+	status = "disabled";
+};
+
+&gmac0{
+	phy-mode = "rmii";
+	use_ephy25m = <1>;
+	pinctrl-0 = <&gmac0_pins_a>;
+	pinctrl-1 = <&gmac0_pins_b>;
+	pinctrl-names = "default", "sleep";
+	tx-delay = <7>;
+	rx-delay = <31>;
+	status = "disabled";
+};
+
+&sdc2 {
+	non-removable;
+	bus-width = <8>;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	no-sdio;
+	no-sd;
+	ctl-spec-caps = <0x8>;
+	cap-mmc-highspeed;
+	sunxi-power-save-mode;
+	sunxi-dis-signal-vol-sw;
+	max-frequency = <100000000>;
+	/*vmmc-supply = <>;*/
+	/*emmc io vol 3.3v*/
+	/*vqmmc-supply = <>;*/
+	/*emmc io vol 1.8v*/
+	/*vqmmc-supply = <>;*/
+	status = "disabled";
+};
+
+&sdc0 {
+	bus-width = <4>;
+	cd-gpios = <&pio PF 6 6 1 3 0xffffffff>;
+	/*non-removable;*/
+	/*broken-cd;*/
+	/*cd-inverted*/
+	/*data3-detect;*/
+	/*card-pwr-gpios = <&pio PH 14 1 1 2 0xffffffff>;*/
+	cd-used-24M;
+	cap-sd-highspeed;
+	sd-uhs-sdr50;
+	sd-uhs-ddr50;
+	sd-uhs-sdr104;
+	no-sdio;
+	no-mmc;
+	sunxi-signal-vol-sw-without-pmu;
+	sunxi-power-save-mode;
+	/*sunxi-dis-signal-vol-sw;*/
+	max-frequency = <150000000>;
+	ctl-spec-caps = <0x8>;
+	/*vmmc-supply = <>;*/
+	/*vqmmc33sw-supply = <>;*/
+	/*vdmmc33sw-supply = <>;*/
+	/*vqmmc18sw-supply = <>;*/
+	/*vdmmc18sw-supply = <>;*/
+	status = "okay";
+};
+
+&sdc1 {
+	bus-width = <4>;
+	no-mmc;
+	no-sd;
+	cap-sd-highspeed;
+	/*sd-uhs-sdr12*/
+	/*sd-uhs-sdr25*/
+	/*sd-uhs-sdr50;*/
+	/*sd-uhs-ddr50;*/
+	/*sd-uhs-sdr104*/
+	/*sunxi-power-save-mode;*/
+	/*sunxi-dis-signal-vol-sw;*/
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	ignore-pm-notify;
+	max-frequency = <50000000>;
+	min-frequency = <50000000>;
+	ctl-spec-caps = <0x8>;
+	status = "okay";
+};
+
+&disp {
+	disp_init_enable         = <1>;
+	disp_mode                = <0>;
+
+	screen0_output_type      = <1>;
+	screen0_output_mode      = <4>;
+
+	screen1_output_type      = <3>;
+	screen1_output_mode      = <10>;
+
+	screen1_output_format    = <0>;
+	screen1_output_bits      = <0>;
+	screen1_output_eotf      = <4>;
+	screen1_output_cs        = <257>;
+	screen1_output_range     = <2>;
+	screen1_output_scan      = <0>;
+	screen1_output_aspect_ratio = <8>;
+
+	dev0_output_type         = <1>;
+	dev0_output_mode         = <4>;
+	dev0_screen_id           = <0>;
+	dev0_do_hpd              = <0>;
+
+	dev1_output_type         = <4>;
+	dev1_output_mode         = <10>;
+	dev1_screen_id           = <1>;
+	dev1_do_hpd              = <1>;
+
+	def_output_dev           = <0>;
+
+	fb0_format               = <0>;
+	fb0_width                = <720>;
+	fb0_height               = <1440>;
+
+	fb1_format               = <0>;
+	fb1_width                = <0>;
+	fb1_height               = <0>;
+	chn_cfg_mode             = <1>;
+
+	disp_para_zone           = <1>;
+};
+
+&lcd0 {
+	base_config_start   = <1>;
+	lcd_used            = <1>;
+
+	lcd_driver_name     = "jd9365_mipi";
+
+	lcd_bl_0_percent    = <0>;
+	lcd_bl_40_percent   = <23>;
+	lcd_bl_100_percent  = <100>;
+	lcd_bl_en = <&pio PD 20 1 1 3 1>;
+	lcd_backlight       = <150>;
+
+	lcd_if              = <4>;
+	lcd_x               = <720>;
+	lcd_y               = <1440>;
+	lcd_width           = <87>;
+	lcd_height          = <166>;
+	lcd_dclk_freq       = <68>;
+
+	lcd_pwm_used        = <1>;
+	lcd_pwm_ch          = <9>;
+	lcd_pwm_freq        = <50000>;
+	lcd_pwm_pol         = <1>;
+	lcd_pwm_max_limit   = <255>;
+
+	lcd_hbp             = <50>;
+	lcd_ht              = <830>;
+	lcd_hspw            = <10>;
+	lcd_vbp             = <30>;
+	lcd_vt              = <1642>;
+	lcd_vspw            = <2>;
+
+	lcd_dsi_if          = <0>;
+	lcd_dsi_lane        = <4>;
+	lcd_dsi_format      = <0>;
+	lcd_dsi_te          = <0>;
+	lcd_dsi_eotp        = <0>;
+
+	lcd_frm             = <0>;
+	lcd_io_phase        = <0x0000>;
+	lcd_hv_clk_phase    = <0>;
+	lcd_hv_sync_polarity= <0>;
+	lcd_gamma_en        = <0>;
+	lcd_bright_curve_en = <0>;
+	lcd_cmap_en         = <0>;
+
+	lcdgamma4iep        = <22>;
+
+	lcd_gpio_0          = <&pio PD 19 1 0 3 1>;
+	/*lcd_gpio_1          = <&pio PD 20 1 0 3 1>;*/
+	pinctrl-0           = <&dsi4lane_pins_a>;
+	pinctrl-1           = <&dsi4lane_pins_b>;
+	base_config_end     = <1>;
+};
+
+&e907_rproc {
+	memory-region = <&e907_dram>, <&vdev0buffer>, <&vdev0vring0>, <&vdev0vring1>;
+	memory-mappings =
+		// DA 	         len         PA 
+		// DDR for e907  
+		< 0x48000000 0x00400000 0x48000000 >;
+	iommus = <&mmu_aw 5 1>;
+	firmware-name = "melis-elf";
+	status = "okay";
+};
+
+/* 2026-11-06 VE 提频测试：父时钟 400M → 480M（先验证，不稳就删掉本节点回 400M）
+ * 依据：ve_parents[] 允许 pll_periph0480m（drivers/clk/sunxi/clk-sun8iw21.c:344）；
+ *   实测 clk_summary 该 PLL = 480000000 且 use=0/open=0（无人占用），
+ *   且注册带 CLK_NO_DISABLE，不会因无用户被关闭。
+ * 原理：dtsi 原 clocks=<&clk_pll_periph0400m>,<&clk_ve> 把 parent 锁在 400M，
+ *   VencSetFreq() 只调 clk_set_rate、不会切 parent，所以设 500M 会静默 clamp 回 400M。
+ * 不选 pll_npux4(492M)：open=2，NPU 在用；不选 pll_video0x4(408M)：只高 2% 且已被占用。
+ * 风险：480M 超官方标称（122.9 Mpx/s 按 400M 算）+20%，需验证编码花屏、VEnc 报错、DDR 带宽。 */
+&ve {
+	clocks = <&clk_pll_periph0480m>, <&clk_ve>;
+	/* 只改 clocks 不会切 mux：clk_ve 的 ops 没有 determine_rate，
+	 * clk_set_rate 只按当前父时钟算分频。必须显式切换父时钟；
+	 * platform.c 在 probe 前会调用 of_clk_set_defaults() 应用这两条。 */
+	assigned-clocks = <&clk_ve>;
+	assigned-clock-parents = <&clk_pll_periph0480m>;
+	/* 切父不会重算分频：实测只切父时 ve = 480/3 = 160MHz。
+	 * clk-conf.c 里先 __set_clk_parents 再 __set_clk_rates，所以这里写目标频率，
+	 * 分频会被重新算成 1，ve 才能到 480MHz。 */
+	assigned-clock-rates = <480000000>;
+};
